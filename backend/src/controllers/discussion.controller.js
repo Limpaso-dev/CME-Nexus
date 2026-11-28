@@ -1,10 +1,12 @@
-import mongoose from "mongoose";
-import Content from "../models/Content.js";
-import Discussion from "../models/Discussion.js";
+import { prisma } from "../config/db.js";
+import { isValidId } from "../utils/ids.js";
+import { serializeDiscussion } from "../utils/serializers.js";
+
+const authorSelect = { select: { id: true, name: true, role: true } };
 
 const buildDiscussionTree = (posts) => {
   const nodes = posts.map((post) => ({
-    ...post.toObject(),
+    ...serializeDiscussion(post),
     replies: []
   }));
 
@@ -42,47 +44,51 @@ export const createDiscussion = async (req, res) => {
 
     const { contentId, message, parentId } = req.body;
 
-    if (!mongoose.Types.ObjectId.isValid(contentId)) {
+    if (!isValidId(contentId)) {
       return res.status(400).json({ message: "Invalid content id" });
     }
 
-    if (!message?.trim()) {
+    if (typeof message !== "string" || !message.trim()) {
       return res.status(400).json({ message: "message is required" });
     }
 
-    const content = await Content.findById(contentId);
+    const content = await prisma.content.findUnique({
+      where: { id: contentId },
+      select: { id: true }
+    });
     if (!content) {
       return res.status(404).json({ message: "Content not found" });
     }
 
     let normalizedParentId = null;
     if (parentId != null && parentId !== "") {
-      if (!mongoose.Types.ObjectId.isValid(parentId)) {
+      if (!isValidId(parentId)) {
         return res.status(400).json({ message: "Invalid parent discussion id" });
       }
 
-      const parentPost = await Discussion.findOne({
-        _id: parentId,
-        contentId
+      const parentPost = await prisma.discussion.findFirst({
+        where: { id: parentId, contentId },
+        select: { id: true }
       });
 
       if (!parentPost) {
         return res.status(404).json({ message: "Parent discussion not found" });
       }
 
-      normalizedParentId = parentPost._id;
+      normalizedParentId = parentPost.id;
     }
 
-    const post = await Discussion.create({
-      contentId,
-      parentId: normalizedParentId,
-      message: message.trim(),
-      userId: req.user.id
+    const post = await prisma.discussion.create({
+      data: {
+        contentId,
+        parentId: normalizedParentId,
+        message: message.trim(),
+        userId: req.user.id
+      },
+      include: { user: authorSelect }
     });
 
-    const populatedPost = await post.populate("userId", "name role");
-
-    return res.status(201).json(populatedPost);
+    return res.status(201).json(serializeDiscussion(post));
   } catch (error) {
     console.error("Create discussion error:", error);
     return res.status(500).json({ message: "Failed to create discussion" });
@@ -91,15 +97,15 @@ export const createDiscussion = async (req, res) => {
 
 export const getDiscussions = async (req, res) => {
   try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.contentId)) {
+    if (!isValidId(req.params.contentId)) {
       return res.status(400).json({ message: "Invalid content id" });
     }
 
-    const posts = await Discussion.find({
-      contentId: req.params.contentId
-    })
-      .populate("userId", "name role")
-      .sort({ createdAt: 1 });
+    const posts = await prisma.discussion.findMany({
+      where: { contentId: req.params.contentId },
+      include: { user: authorSelect },
+      orderBy: { createdAt: "asc" }
+    });
 
     return res.json(buildDiscussionTree(posts));
   } catch (error) {

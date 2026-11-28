@@ -1,20 +1,32 @@
-import Certificate from "../models/Certificate.js";
-import Content from "../models/Content.js";
-import Progress from "../models/Progress.js";
-import User from "../models/User.js";
+import { prisma } from "../config/db.js";
+import { serializeContent, serializeProgress, serializeUser } from "../utils/serializers.js";
 
 export const getDashboard = async (req, res) => {
   try {
     const userId = req.user.id;
 
     const [completedSessions, certificates, recentProgress, user] = await Promise.all([
-      Progress.countDocuments({ userId, completed: true }),
-      Certificate.countDocuments({ userId }),
-      Progress.find({ userId })
-        .populate("contentId", "title discipline contentType credits eventDate")
-        .sort({ updatedAt: -1 })
-        .limit(5),
-      User.findById(userId).select("-password")
+      prisma.progress.count({ where: { userId, completed: true } }),
+      prisma.certificate.count({ where: { userId } }),
+      prisma.progress.findMany({
+        where: { userId },
+        include: {
+          moduleProgress: true,
+          content: {
+            select: {
+              id: true,
+              title: true,
+              discipline: true,
+              contentType: true,
+              credits: true,
+              eventDate: true
+            }
+          }
+        },
+        orderBy: { updatedAt: "desc" },
+        take: 5
+      }),
+      prisma.user.findUnique({ where: { id: userId } })
     ]);
 
     if (!user) {
@@ -22,11 +34,11 @@ export const getDashboard = async (req, res) => {
     }
 
     return res.json({
-      user,
+      user: serializeUser(user),
       totalCredits: user.totalCredits,
       completedSessions,
       certificates,
-      recentProgress
+      recentProgress: recentProgress.map(serializeProgress)
     });
   } catch (error) {
     console.error("Dashboard error:", error);
@@ -49,39 +61,34 @@ export const getAdminDashboard = async (req, res) => {
       contentByType,
       contentByDiscipline
     ] = await Promise.all([
-      User.countDocuments(),
-      Content.countDocuments(),
-      Progress.countDocuments({ completed: true }),
-      Certificate.countDocuments(),
-      User.find().select("-password").sort({ createdAt: -1 }).limit(5),
-      Content.find().populate("createdBy", "name email").sort({ createdAt: -1 }).limit(5),
-      User.countDocuments({ role: "admin" }),
-      Content.countDocuments({ learningMode: "course" }),
-      Content.countDocuments({ isLiveEvent: true }),
-      Content.aggregate([
-        {
-          $group: {
-            _id: "$contentType",
-            count: { $sum: 1 }
-          }
-        },
-        { $sort: { count: -1 } }
-      ]),
-      Content.aggregate([
-        {
-          $match: {
-            discipline: { $nin: [null, ""] }
-          }
-        },
-        {
-          $group: {
-            _id: "$discipline",
-            count: { $sum: 1 }
-          }
-        },
-        { $sort: { count: -1 } },
-        { $limit: 6 }
-      ])
+      prisma.user.count(),
+      prisma.content.count(),
+      prisma.progress.count({ where: { completed: true } }),
+      prisma.certificate.count(),
+      prisma.user.findMany({ orderBy: { createdAt: "desc" }, take: 5 }),
+      prisma.content.findMany({
+        orderBy: { createdAt: "desc" },
+        take: 5,
+        include: {
+          createdBy: { select: { id: true, name: true, email: true } },
+          modules: { orderBy: { position: "asc" } }
+        }
+      }),
+      prisma.user.count({ where: { role: "admin" } }),
+      prisma.content.count({ where: { learningMode: "course" } }),
+      prisma.content.count({ where: { isLiveEvent: true } }),
+      prisma.content.groupBy({
+        by: ["contentType"],
+        _count: { _all: true },
+        orderBy: { _count: { contentType: "desc" } }
+      }),
+      prisma.content.groupBy({
+        by: ["discipline"],
+        where: { discipline: { not: null }, NOT: { discipline: "" } },
+        _count: { _all: true },
+        orderBy: { _count: { discipline: "desc" } },
+        take: 6
+      })
     ]);
 
     return res.json({
@@ -94,10 +101,16 @@ export const getAdminDashboard = async (req, res) => {
       totalLiveEvents,
       completedSessions,
       totalCertificates,
-      recentUsers,
-      recentContent,
-      contentByType,
-      contentByDiscipline
+      recentUsers: recentUsers.map(serializeUser),
+      recentContent: recentContent.map(serializeContent),
+      contentByType: contentByType.map((row) => ({
+        _id: row.contentType,
+        count: row._count._all
+      })),
+      contentByDiscipline: contentByDiscipline.map((row) => ({
+        _id: row.discipline,
+        count: row._count._all
+      }))
     });
   } catch (error) {
     console.error("Admin dashboard error:", error);

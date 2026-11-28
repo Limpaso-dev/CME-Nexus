@@ -1,0 +1,178 @@
+// CME Nexus data model (PostgreSQL via Prisma).
+//
+// IDs are strings: rows migrated from MongoDB keep their original 24-character
+// ObjectId hex, new rows get UUIDs. This keeps existing URLs, JWTs and
+// certificate links valid after the migration.
+//
+// The REST API still returns Mongo-style JSON (`_id`, populated objects); see
+// src/utils/serializers.js.
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum Role {
+  user
+  admin
+}
+
+enum LearningMode {
+  session
+  course
+}
+
+enum ContentType {
+  video
+  pdf
+  document
+  notes
+}
+
+model User {
+  id           String   @id @default(uuid())
+  name         String
+  email        String   @unique
+  password     String
+  role         Role     @default(user)
+  profession   String   @default("")
+  organization String   @default("")
+  totalCredits Float    @default(0) @map("total_credits")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  contents     Content[]
+  progress     Progress[]
+  certificates Certificate[]
+  discussions  Discussion[]
+
+  @@map("users")
+}
+
+model Content {
+  id                   String       @id @default(uuid())
+  title                String
+  description          String       @default("")
+  discipline           String?
+  topic                String?
+  speaker              String?
+  summary              String       @default("")
+  keywords             String[]     @default([])
+  eventDate            DateTime?    @map("event_date")
+  learningMode         LearningMode @default(session) @map("learning_mode")
+  fileUrl              String       @default("") @map("file_url")
+  // Cloudinary references: { url, publicId, resourceType, originalName, mimeType, size }
+  primaryAsset         Json?        @map("primary_asset")
+  thumbnailAsset       Json?        @map("thumbnail_asset")
+  attachments          Json         @default("[]")
+  credits              Float        @default(0)
+  minCompletionMinutes Float        @default(10) @map("min_completion_minutes")
+  contentType          ContentType  @map("content_type")
+  isLiveEvent          Boolean      @default(false) @map("is_live_event")
+  archivedAt           DateTime?    @map("archived_at")
+  createdById          String       @map("created_by_id")
+  createdAt            DateTime     @default(now()) @map("created_at")
+  updatedAt            DateTime     @updatedAt @map("updated_at")
+
+  createdBy    User            @relation(fields: [createdById], references: [id])
+  modules      ContentModule[]
+  progress     Progress[]
+  certificates Certificate[]
+  discussions  Discussion[]
+
+  @@index([discipline, contentType, eventDate(sort: Desc)])
+  @@index([createdById, createdAt(sort: Desc)])
+  @@map("content")
+}
+
+model ContentModule {
+  id               String @id @default(uuid())
+  contentId        String @map("content_id")
+  position         Int
+  title            String
+  content          String @default("")
+  resourceUrl      String @default("") @map("resource_url")
+  estimatedMinutes Float  @default(5) @map("estimated_minutes")
+
+  contentItem    Content          @relation(fields: [contentId], references: [id], onDelete: Cascade)
+  moduleProgress ModuleProgress[]
+
+  @@index([contentId, position])
+  @@map("content_modules")
+}
+
+model Progress {
+  id                String    @id @default(uuid())
+  userId            String    @map("user_id")
+  contentId         String    @map("content_id")
+  completed         Boolean   @default(false)
+  lastReadModuleId  String    @default("") @map("last_read_module_id")
+  engagementSeconds Float     @default(0) @map("engagement_seconds")
+  percentComplete   Int       @default(0) @map("percent_complete")
+  completedAt       DateTime? @map("completed_at")
+  createdAt         DateTime  @default(now()) @map("created_at")
+  updatedAt         DateTime  @updatedAt @map("updated_at")
+
+  user           User             @relation(fields: [userId], references: [id])
+  content        Content          @relation(fields: [contentId], references: [id], onDelete: Cascade)
+  moduleProgress ModuleProgress[]
+
+  @@unique([userId, contentId])
+  @@index([userId, completed, updatedAt(sort: Desc)])
+  @@map("progress")
+}
+
+model ModuleProgress {
+  id           String    @id @default(uuid())
+  progressId   String    @map("progress_id")
+  moduleId     String    @map("module_id")
+  secondsSpent Float     @default(0) @map("seconds_spent")
+  completed    Boolean   @default(false)
+  completedAt  DateTime? @map("completed_at")
+
+  progress Progress      @relation(fields: [progressId], references: [id], onDelete: Cascade)
+  module   ContentModule @relation(fields: [moduleId], references: [id], onDelete: Cascade)
+
+  @@unique([progressId, moduleId])
+  @@map("module_progress")
+}
+
+model Certificate {
+  id            String   @id @default(uuid())
+  // Public code printed on the PDF and encoded in the QR link (12 hex characters).
+  certificateId String   @unique @map("certificate_code")
+  userId        String   @map("user_id")
+  // Kept (set to NULL) when the content is deleted, so issued certificates stay verifiable.
+  contentId     String?  @map("content_id")
+  issuedAt      DateTime @map("issued_at")
+  createdAt     DateTime @default(now()) @map("created_at")
+  updatedAt     DateTime @updatedAt @map("updated_at")
+
+  user    User     @relation(fields: [userId], references: [id])
+  content Content? @relation(fields: [contentId], references: [id], onDelete: SetNull)
+
+  @@unique([userId, contentId])
+  @@index([userId, issuedAt(sort: Desc)])
+  @@map("certificates")
+}
+
+model Discussion {
+  id        String   @id @default(uuid())
+  contentId String   @map("content_id")
+  userId    String   @map("user_id")
+  parentId  String?  @map("parent_id")
+  message   String
+  createdAt DateTime @default(now()) @map("created_at")
+  updatedAt DateTime @updatedAt @map("updated_at")
+
+  content Content      @relation(fields: [contentId], references: [id], onDelete: Cascade)
+  user    User         @relation(fields: [userId], references: [id])
+  parent  Discussion?  @relation("DiscussionReplies", fields: [parentId], references: [id], onDelete: Cascade)
+  replies Discussion[] @relation("DiscussionReplies")
+
+  @@index([contentId, parentId, createdAt(sort: Desc)])
+  @@map("discussions")
+}
