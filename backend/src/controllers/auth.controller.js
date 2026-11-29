@@ -1,11 +1,12 @@
 import bcrypt from "bcrypt";
 import jwt from "jsonwebtoken";
-import User from "../models/User.js";
+import { prisma } from "../config/db.js";
+import { serializeUser } from "../utils/serializers.js";
 
 const EMAIL_REGEX = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 
 const sanitizeUser = (user) => ({
-  id: user._id,
+  id: user.id,
   name: user.name,
   email: user.email,
   role: user.role,
@@ -17,7 +18,7 @@ const sanitizeUser = (user) => ({
 const issueToken = (user) =>
   jwt.sign(
     {
-      id: user._id,
+      id: user.id,
       role: user.role,
       name: user.name
     },
@@ -47,20 +48,22 @@ export const register = async (req, res) => {
       });
     }
 
-    const exists = await User.findOne({ email: normalizedEmail });
+    const exists = await prisma.user.findUnique({ where: { email: normalizedEmail } });
     if (exists) {
       return res.status(400).json({ message: "Email already in use" });
     }
 
     const hashed = await bcrypt.hash(password, 10);
 
-    const user = await User.create({
-      name: name.trim(),
-      email: normalizedEmail,
-      password: hashed,
-      profession: typeof profession === "string" ? profession.trim() : "",
-      organization: typeof organization === "string" ? organization.trim() : "",
-      role: "user"
+    const user = await prisma.user.create({
+      data: {
+        name: name.trim(),
+        email: normalizedEmail,
+        password: hashed,
+        profession: typeof profession === "string" ? profession.trim() : "",
+        organization: typeof organization === "string" ? organization.trim() : "",
+        role: "user"
+      }
     });
 
     return res.status(201).json({
@@ -68,6 +71,11 @@ export const register = async (req, res) => {
       user: sanitizeUser(user)
     });
   } catch (err) {
+    // Two simultaneous sign-ups with the same email: the unique index wins.
+    if (err?.code === "P2002") {
+      return res.status(400).json({ message: "Email already in use" });
+    }
+
     console.error("Register error:", err);
     return res.status(500).json({ message: "Server error" });
   }
@@ -82,7 +90,7 @@ export const login = async (req, res) => {
     }
 
     const normalizedEmail = email.trim().toLowerCase();
-    const user = await User.findOne({ email: normalizedEmail });
+    const user = await prisma.user.findUnique({ where: { email: normalizedEmail } });
 
     if (!user) {
       return res.status(400).json({ message: "Invalid email or password" });
@@ -112,13 +120,13 @@ export const login = async (req, res) => {
 
 export const getCurrentUser = async (req, res) => {
   try {
-    const user = await User.findById(req.user.id).select("-password");
+    const user = await prisma.user.findUnique({ where: { id: req.user.id } });
 
     if (!user) {
       return res.status(404).json({ message: "User not found" });
     }
 
-    return res.json(user);
+    return res.json(serializeUser(user));
   } catch (err) {
     console.error("Get current user error:", err);
     return res.status(500).json({ message: "Server error" });

@@ -1,12 +1,13 @@
 import crypto from "crypto";
-import mongoose from "mongoose";
-import Certificate from "../models/Certificate.js";
-import Content from "../models/Content.js";
-import Progress from "../models/Progress.js";
-import User from "../models/User.js";
+import { prisma } from "../config/db.js";
 import { generateCertificate } from "../utils/generateCertificate.js";
+import { isValidId } from "../utils/ids.js";
+import { serializeProgress } from "../utils/serializers.js";
 
 const MAX_TRACKED_SECONDS_PER_REQUEST = 30;
+
+const progressInclude = { moduleProgress: true };
+const orderedModules = { modules: { orderBy: { position: "asc" } } };
 
 const clampTrackedSeconds = (value) => {
   const seconds = Number(value);
@@ -23,56 +24,55 @@ const getSessionRequirementSeconds = (content) =>
 const getModuleRequirementSeconds = (module) =>
   Math.max(1, Number(module.estimatedMinutes) || 5) * 60;
 
-const getOrCreateModuleProgress = (record, moduleId) => {
-  let moduleProgress = record.moduleProgress.find((entry) => entry.moduleId === moduleId);
+const getCompletedModuleIds = (record) =>
+  record.moduleProgress.filter((entry) => entry.completed).map((entry) => entry.moduleId);
 
-  if (!moduleProgress) {
-    record.moduleProgress.push({
-      moduleId,
-      secondsSpent: 0,
-      completed: false,
-      completedAt: null
-    });
-    moduleProgress = record.moduleProgress.find((entry) => entry.moduleId === moduleId);
-  }
-
-  return moduleProgress;
-};
-
-const syncCompletedModuleIds = (record) => {
-  record.completedModuleIds = record.moduleProgress
-    .filter((entry) => entry.completed)
-    .map((entry) => entry.moduleId);
-};
-
-const buildProgressSnapshot = (record, content) => {
+const calculatePercentComplete = (record, content) => {
   const moduleCount = content.modules.length;
-  let percentComplete = 0;
 
   if (moduleCount > 0) {
-    syncCompletedModuleIds(record);
     const totalProgress = content.modules.reduce((sum, module) => {
-      const moduleProgress = record.moduleProgress.find(
-        (entry) => entry.moduleId === String(module._id)
-      );
-      const requiredSeconds = getModuleRequirementSeconds(module);
+      const moduleProgress = record.moduleProgress.find((entry) => entry.moduleId === module.id);
       const ratio = moduleProgress
-        ? Math.min(moduleProgress.secondsSpent / requiredSeconds, 1)
+        ? Math.min(moduleProgress.secondsSpent / getModuleRequirementSeconds(module), 1)
         : 0;
 
       return sum + ratio;
     }, 0);
 
-    percentComplete = Math.round((totalProgress / moduleCount) * 100);
-  } else {
-    const requiredSeconds = getSessionRequirementSeconds(content);
-    percentComplete = record.completed
-      ? 100
-      : Math.round((Math.min(record.engagementSeconds / requiredSeconds, 1)) * 100);
+    return Math.round((totalProgress / moduleCount) * 100);
   }
 
-  record.percentComplete = percentComplete;
-  return record;
+  const requiredSeconds = getSessionRequirementSeconds(content);
+  return record.completed
+    ? 100
+    : Math.round(Math.min(record.engagementSeconds / requiredSeconds, 1) * 100);
+};
+
+const withSnapshot = (record, content) => ({
+  ...record,
+  percentComplete: calculatePercentComplete(record, content)
+});
+
+const findOrCreateProgress = async (userId, contentId) => {
+  const where = { userId_contentId: { userId, contentId } };
+  const existing = await prisma.progress.findUnique({ where, include: progressInclude });
+  if (existing) {
+    return existing;
+  }
+
+  try {
+    return await prisma.progress.create({
+      data: { userId, contentId },
+      include: progressInclude
+    });
+  } catch (error) {
+    // Another request created it first.
+    if (error?.code === "P2002") {
+      return prisma.progress.findUnique({ where, include: progressInclude });
+    }
+    throw error;
+  }
 };
 
 const rejectAdminTracking = (req, res) => {
@@ -95,17 +95,20 @@ export const markModuleRead = async (req, res) => {
     const { contentId, moduleId, seconds } = req.body;
     const userId = req.user.id;
 
-    if (!mongoose.Types.ObjectId.isValid(contentId)) {
+    if (!isValidId(contentId)) {
       return res.status(400).json({ message: "Invalid content id" });
     }
 
-    const content = await Content.findById(contentId);
+    const content = await prisma.content.findUnique({
+      where: { id: contentId },
+      include: orderedModules
+    });
     if (!content) {
       return res.status(404).json({ message: "Content not found" });
     }
 
-    const moduleExists = content.modules.some((module) => String(module._id) === moduleId);
-    if (!moduleExists) {
+    const currentModule = content.modules.find((module) => module.id === moduleId);
+    if (!currentModule) {
       return res.status(404).json({ message: "Module not found" });
     }
 
@@ -114,42 +117,71 @@ export const markModuleRead = async (req, res) => {
       return res.status(400).json({ message: "A valid engagement duration is required" });
     }
 
-    let record = await Progress.findOne({ userId, contentId });
-    if (!record) {
-      record = await Progress.create({
-        userId,
-        contentId,
-        completedModuleIds: [],
-        percentComplete: 0
-      });
-    }
-
-    const currentModule = content.modules.find((module) => String(module._id) === moduleId);
+    const record = await findOrCreateProgress(userId, contentId);
     const requiredSeconds = getModuleRequirementSeconds(currentModule);
-    const moduleProgress = getOrCreateModuleProgress(record, moduleId);
+    const previous = record.moduleProgress.find((entry) => entry.moduleId === moduleId) || {
+      moduleId,
+      secondsSpent: 0,
+      completed: false,
+      completedAt: null
+    };
 
-    if (!moduleProgress.completed) {
-      moduleProgress.secondsSpent = Math.min(
-        moduleProgress.secondsSpent + trackedSeconds,
-        requiredSeconds
-      );
-
-      if (moduleProgress.secondsSpent >= requiredSeconds) {
-        moduleProgress.completed = true;
-        moduleProgress.completedAt = moduleProgress.completedAt || new Date();
-      }
+    let next = previous;
+    if (!previous.completed) {
+      const secondsSpent = Math.min(previous.secondsSpent + trackedSeconds, requiredSeconds);
+      const completed = secondsSpent >= requiredSeconds;
+      next = {
+        ...previous,
+        secondsSpent,
+        completed,
+        completedAt: completed ? previous.completedAt || new Date() : previous.completedAt
+      };
     }
 
-    record.lastReadModuleId = moduleId;
-    syncCompletedModuleIds(record);
-    buildProgressSnapshot(record, content);
-    await record.save();
+    const percentComplete = calculatePercentComplete(
+      {
+        ...record,
+        moduleProgress: [
+          ...record.moduleProgress.filter((entry) => entry.moduleId !== moduleId),
+          next
+        ]
+      },
+      content
+    );
+
+    const operations = [];
+    if (!previous.completed) {
+      const values = {
+        secondsSpent: next.secondsSpent,
+        completed: next.completed,
+        completedAt: next.completedAt
+      };
+
+      operations.push(
+        prisma.moduleProgress.upsert({
+          where: { progressId_moduleId: { progressId: record.id, moduleId } },
+          create: { progressId: record.id, moduleId, ...values },
+          update: values
+        })
+      );
+    }
+
+    operations.push(
+      prisma.progress.update({
+        where: { id: record.id },
+        data: { lastReadModuleId: moduleId, percentComplete },
+        include: progressInclude
+      })
+    );
+
+    const results = await prisma.$transaction(operations);
+    const updated = results[results.length - 1];
 
     return res.json({
-      message: moduleProgress.completed
+      message: next.completed
         ? "Module learning requirement completed"
         : "Module engagement tracked",
-      progress: record
+      progress: serializeProgress(updated)
     });
   } catch (error) {
     console.error("Module progress error:", error);
@@ -166,11 +198,14 @@ export const trackEngagement = async (req, res) => {
     const { contentId, seconds } = req.body;
     const userId = req.user.id;
 
-    if (!mongoose.Types.ObjectId.isValid(contentId)) {
+    if (!isValidId(contentId)) {
       return res.status(400).json({ message: "Invalid content id" });
     }
 
-    const content = await Content.findById(contentId);
+    const content = await prisma.content.findUnique({
+      where: { id: contentId },
+      include: orderedModules
+    });
     if (!content) {
       return res.status(404).json({ message: "Content not found" });
     }
@@ -180,35 +215,45 @@ export const trackEngagement = async (req, res) => {
       return res.status(400).json({ message: "A valid engagement duration is required" });
     }
 
-    let record = await Progress.findOne({ userId, contentId });
-    if (!record) {
-      record = await Progress.create({
-        userId,
-        contentId,
-        completedModuleIds: [],
-        percentComplete: 0
-      });
-    }
+    const record = await findOrCreateProgress(userId, contentId);
 
+    let { engagementSeconds } = record;
     if (content.learningMode !== "course") {
-      const requiredSeconds = getSessionRequirementSeconds(content);
-      record.engagementSeconds = Math.min(
-        record.engagementSeconds + trackedSeconds,
-        requiredSeconds
+      engagementSeconds = Math.min(
+        engagementSeconds + trackedSeconds,
+        getSessionRequirementSeconds(content)
       );
     }
 
-    buildProgressSnapshot(record, content);
-    await record.save();
+    const percentComplete = calculatePercentComplete({ ...record, engagementSeconds }, content);
+
+    const updated = await prisma.progress.update({
+      where: { id: record.id },
+      data: { engagementSeconds, percentComplete },
+      include: progressInclude
+    });
 
     return res.json({
       message: "Learning engagement tracked",
-      progress: record
+      progress: serializeProgress(updated)
     });
   } catch (error) {
     console.error("Track engagement error:", error);
     return res.status(500).json({ message: "Server error" });
   }
+};
+
+const alreadyCompletedResponse = async (res, { userId, contentId, record, content }) => {
+  const existingCertificate = await prisma.certificate.findFirst({
+    where: { userId, contentId }
+  });
+
+  return res.json({
+    message: "Already completed",
+    alreadyCompleted: true,
+    progress: serializeProgress(withSnapshot(record, content)),
+    certificateId: existingCertificate?.certificateId ?? null
+  });
 };
 
 export const markComplete = async (req, res) => {
@@ -220,13 +265,13 @@ export const markComplete = async (req, res) => {
     const { contentId } = req.body;
     const userId = req.user.id;
 
-    if (!mongoose.Types.ObjectId.isValid(contentId)) {
+    if (!isValidId(contentId)) {
       return res.status(400).json({ message: "Invalid content id" });
     }
 
     const [content, user] = await Promise.all([
-      Content.findById(contentId),
-      User.findById(userId)
+      prisma.content.findUnique({ where: { id: contentId }, include: orderedModules }),
+      prisma.user.findUnique({ where: { id: userId } })
     ]);
 
     if (!content) {
@@ -237,88 +282,102 @@ export const markComplete = async (req, res) => {
       return res.status(404).json({ message: "User not found" });
     }
 
-    let record = await Progress.findOne({ userId, contentId });
-    if (!record) {
-      record = await Progress.create({
-        userId,
-        contentId,
-        completedModuleIds: [],
-        percentComplete: 0
-      });
-    }
+    const record = await findOrCreateProgress(userId, contentId);
 
     if (content.learningMode === "course" && content.modules.length > 0) {
-      const moduleIds = content.modules.map((module) => String(module._id));
-      const readAllModules = moduleIds.every((moduleId) => record.completedModuleIds.includes(moduleId));
+      const completedModuleIds = getCompletedModuleIds(record);
+      const readAllModules = content.modules.every((module) =>
+        completedModuleIds.includes(module.id)
+      );
 
       if (!readAllModules) {
-        buildProgressSnapshot(record, content);
-
         return res.status(400).json({
           message: "Read all course modules before marking this course as complete",
-          progress: record
+          progress: serializeProgress(withSnapshot(record, content))
         });
       }
-    } else {
-      const requiredSeconds = getSessionRequirementSeconds(content);
-      if (record.engagementSeconds < requiredSeconds) {
-        buildProgressSnapshot(record, content);
-
-        return res.status(400).json({
-          message: "Spend more time with this learning material before marking it complete",
-          progress: record
-        });
-      }
+    } else if (record.engagementSeconds < getSessionRequirementSeconds(content)) {
+      return res.status(400).json({
+        message: "Spend more time with this learning material before marking it complete",
+        progress: serializeProgress(withSnapshot(record, content))
+      });
     }
 
     if (record.completed) {
-      const existingCertificate = await Certificate.findOne({ userId, contentId });
-
-      return res.json({
-        message: "Already completed",
-        alreadyCompleted: true,
-        progress: buildProgressSnapshot(record, content),
-        certificateId: existingCertificate?.certificateId ?? null
-      });
+      return alreadyCompletedResponse(res, { userId, contentId, record, content });
     }
 
-    record.completed = true;
-    record.completedAt = new Date();
-    buildProgressSnapshot(record, content);
-    record.percentComplete = 100;
-    await record.save();
+    const completedAt = new Date();
 
-    let awardedCredits = 0;
-    if (content.credits > 0) {
-      user.totalCredits += content.credits;
-      await user.save();
-      awardedCredits = content.credits;
-    }
-
-    let certificate = await Certificate.findOne({ userId, contentId });
-    if (!certificate) {
-      const certificateId = crypto.randomBytes(6).toString("hex");
-
-      certificate = await Certificate.create({
-        userId,
-        contentId,
-        certificateId,
-        issuedAt: new Date()
+    // The guarded update makes completion happen exactly once, even when two
+    // requests arrive together, so credits cannot be awarded twice.
+    const outcome = await prisma.$transaction(async (tx) => {
+      const { count } = await tx.progress.updateMany({
+        where: { id: record.id, completed: false },
+        data: { completed: true, completedAt, percentComplete: 100 }
       });
 
+      if (count === 0) {
+        return { alreadyCompleted: true };
+      }
+
+      let awardedCredits = 0;
+      let totalCredits = user.totalCredits;
+
+      if (content.credits > 0) {
+        const updatedUser = await tx.user.update({
+          where: { id: userId },
+          data: { totalCredits: { increment: content.credits } }
+        });
+        awardedCredits = content.credits;
+        totalCredits = updatedUser.totalCredits;
+      }
+
+      let certificate = await tx.certificate.findFirst({ where: { userId, contentId } });
+      let certificateCreated = false;
+
+      if (!certificate) {
+        certificate = await tx.certificate.create({
+          data: {
+            userId,
+            contentId,
+            certificateId: crypto.randomBytes(6).toString("hex"),
+            issuedAt: completedAt
+          }
+        });
+        certificateCreated = true;
+      }
+
+      return { awardedCredits, totalCredits, certificate, certificateCreated };
+    });
+
+    if (outcome.alreadyCompleted) {
+      const latest = await prisma.progress.findUnique({
+        where: { id: record.id },
+        include: progressInclude
+      });
+      return alreadyCompletedResponse(res, { userId, contentId, record: latest, content });
+    }
+
+    if (outcome.certificateCreated) {
       await generateCertificate({
         name: user.name,
         title: content.title,
-        certificateId
+        certificateId: outcome.certificate.certificateId
       });
     }
 
+    const updated = await prisma.progress.findUnique({
+      where: { id: record.id },
+      include: progressInclude
+    });
+
     return res.json({
       message: "Marked complete, credits awarded, certificate generated",
-      progress: record,
-      awardedCredits,
-      totalCredits: user.totalCredits,
-      certificateId: certificate.certificateId
+      progress: serializeProgress(updated),
+      awardedCredits: outcome.awardedCredits,
+      totalCredits: outcome.totalCredits,
+      certificateId: outcome.certificate.certificateId
     });
   } catch (error) {
     console.error("Progress error:", error);
@@ -332,11 +391,29 @@ export const getMyProgress = async (req, res) => {
       return res.json([]);
     }
 
-    const progress = await Progress.find({ userId: req.user.id })
-      .populate("contentId", "title discipline topic speaker contentType credits eventDate learningMode modules")
-      .sort({ updatedAt: -1 });
+    const progress = await prisma.progress.findMany({
+      where: { userId: req.user.id },
+      include: {
+        ...progressInclude,
+        content: {
+          select: {
+            id: true,
+            title: true,
+            discipline: true,
+            topic: true,
+            speaker: true,
+            contentType: true,
+            credits: true,
+            eventDate: true,
+            learningMode: true,
+            ...orderedModules
+          }
+        }
+      },
+      orderBy: { updatedAt: "desc" }
+    });
 
-    return res.json(progress);
+    return res.json(progress.map(serializeProgress));
   } catch (error) {
     console.error("Get progress error:", error);
     return res.status(500).json({ message: "Server error" });

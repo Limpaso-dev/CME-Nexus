@@ -1,3 +1,5 @@
 .env
 node_modules
 dist
+# Certificate PDFs generated at runtime
+backend/certificates/*.pdf

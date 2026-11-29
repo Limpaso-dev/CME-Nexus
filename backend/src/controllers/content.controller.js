@@ -1,9 +1,16 @@
-import mongoose from "mongoose";
-import Content from "../models/Content.js";
+import { prisma } from "../config/db.js";
+import { isValidId } from "../utils/ids.js";
+import { serializeContent } from "../utils/serializers.js";
 import { uploadBufferToCloudinary } from "../utils/uploadToCloudinary.js";
 
 const CONTENT_TYPES = new Set(["video", "pdf", "document", "notes"]);
 const LEARNING_MODES = new Set(["session", "course"]);
+
+const orderedModules = { modules: { orderBy: { position: "asc" } } };
+const contentInclude = {
+  createdBy: { select: { id: true, name: true, email: true } },
+  ...orderedModules
+};
 
 const parseBoolean = (value) => {
   if (typeof value === "boolean") {
@@ -51,13 +58,13 @@ const parseModules = (value) => {
   return rawValue
     .map((module) => {
       const parsedModule = {
-        title: String(module.title || "").trim(),
-        content: String(module.content || "").trim(),
-        resourceUrl: String(module.resourceUrl || "").trim(),
-        estimatedMinutes: Math.max(1, Number(module.estimatedMinutes) || 5)
+        title: String(module?.title || "").trim(),
+        content: String(module?.content || "").trim(),
+        resourceUrl: String(module?.resourceUrl || "").trim(),
+        estimatedMinutes: Math.max(1, Number(module?.estimatedMinutes) || 5)
       };
 
-      if (mongoose.Types.ObjectId.isValid(module._id)) {
+      if (isValidId(module?._id)) {
         parsedModule._id = module._id;
       }
 
@@ -178,125 +185,153 @@ const validateContentPayload = (payload, { partial = false } = {}) => {
   return { errors, data };
 };
 
-const buildContentQuery = (query) => {
-  const filters = {};
-  const {
-    search,
-    discipline,
-    topic,
-    speaker,
-    contentType,
-    learningMode,
-    dateFrom,
-    dateTo,
-    creditsMin,
-    creditsMax,
-    archived
-  } = query;
+// Query-string values can arrive as arrays (?topic=a&topic=b); use the first one.
+const queryString = (value) => {
+  if (Array.isArray(value)) {
+    return typeof value[0] === "string" ? value[0] : "";
+  }
+
+  return typeof value === "string" ? value : "";
+};
+
+// Match user input literally inside LIKE/ILIKE patterns.
+const escapeLike = (value) => value.replace(/[\\%_]/g, (character) => `\\${character}`);
+
+const findContentIdsByKeyword = async (pattern) => {
+  const rows = await prisma.$queryRaw`
+    SELECT id FROM content
+    WHERE EXISTS (
+      SELECT 1 FROM unnest(keywords) AS keyword
+      WHERE keyword ILIKE ${`%${pattern}%`}
+    )`;
+
+  return rows.map((row) => row.id);
+};
+
+const buildContentQuery = async (query) => {
+  const where = {};
+
+  const discipline = queryString(query.discipline).trim();
+  const topic = queryString(query.topic).trim();
+  const speaker = queryString(query.speaker).trim();
+  const contentType = queryString(query.contentType);
+  const learningMode = queryString(query.learningMode);
+  const search = queryString(query.search);
+  const dateFrom = queryString(query.dateFrom);
+  const dateTo = queryString(query.dateTo);
+  const creditsMin = queryString(query.creditsMin);
+  const creditsMax = queryString(query.creditsMax);
+  const archived = queryString(query.archived);
 
   if (discipline) {
-    filters.discipline = new RegExp(`^${discipline.trim()}$`, "i");
+    where.discipline = { equals: discipline, mode: "insensitive" };
   }
 
   if (topic) {
-    filters.topic = new RegExp(topic.trim(), "i");
+    where.topic = { contains: escapeLike(topic), mode: "insensitive" };
   }
 
   if (speaker) {
-    filters.speaker = new RegExp(speaker.trim(), "i");
+    where.speaker = { contains: escapeLike(speaker), mode: "insensitive" };
   }
 
   if (contentType && CONTENT_TYPES.has(contentType)) {
-    filters.contentType = contentType;
+    where.contentType = contentType;
   }
 
   if (learningMode && LEARNING_MODES.has(learningMode)) {
-    filters.learningMode = learningMode;
+    where.learningMode = learningMode;
   }
 
   if (search) {
-    filters.$or = [
-      { title: { $regex: search, $options: "i" } },
-      { description: { $regex: search, $options: "i" } },
-      { topic: { $regex: search, $options: "i" } },
-      { speaker: { $regex: search, $options: "i" } },
-      { summary: { $regex: search, $options: "i" } },
-      { keywords: { $elemMatch: { $regex: search, $options: "i" } } },
-      { "modules.title": { $regex: search, $options: "i" } },
-      { "modules.content": { $regex: search, $options: "i" } }
+    const pattern = escapeLike(search);
+    const contains = { contains: pattern, mode: "insensitive" };
+    const keywordMatches = await findContentIdsByKeyword(pattern);
+
+    where.OR = [
+      { title: contains },
+      { description: contains },
+      { topic: contains },
+      { speaker: contains },
+      { summary: contains },
+      { modules: { some: { OR: [{ title: contains }, { content: contains }] } } },
+      ...(keywordMatches.length > 0 ? [{ id: { in: keywordMatches } }] : [])
     ];
   }
 
   if (dateFrom || dateTo) {
-    filters.eventDate = {};
+    const eventDate = {};
 
     if (dateFrom) {
       const fromDate = new Date(dateFrom);
       if (!Number.isNaN(fromDate.getTime())) {
-        filters.eventDate.$gte = fromDate;
+        eventDate.gte = fromDate;
       }
     }
 
     if (dateTo) {
       const toDate = new Date(dateTo);
       if (!Number.isNaN(toDate.getTime())) {
-        filters.eventDate.$lte = toDate;
+        eventDate.lte = toDate;
       }
     }
 
-    if (Object.keys(filters.eventDate).length === 0) {
-      delete filters.eventDate;
+    if (Object.keys(eventDate).length > 0) {
+      where.eventDate = eventDate;
     }
   }
 
   if (creditsMin || creditsMax) {
-    filters.credits = {};
+    const credits = {};
 
-    if (creditsMin !== undefined && creditsMin !== "") {
+    if (creditsMin) {
       const min = Number(creditsMin);
       if (Number.isFinite(min)) {
-        filters.credits.$gte = min;
+        credits.gte = min;
       }
     }
 
-    if (creditsMax !== undefined && creditsMax !== "") {
+    if (creditsMax) {
       const max = Number(creditsMax);
       if (Number.isFinite(max)) {
-        filters.credits.$lte = max;
+        credits.lte = max;
       }
     }
 
-    if (Object.keys(filters.credits).length === 0) {
-      delete filters.credits;
+    if (Object.keys(credits).length > 0) {
+      where.credits = credits;
     }
   }
 
   if (archived === "true") {
-    filters.archivedAt = { $ne: null };
+    where.archivedAt = { not: null };
   }
 
   if (archived === "false") {
-    filters.archivedAt = null;
+    where.archivedAt = null;
   }
 
-  return filters;
+  return where;
 };
 
 const parseSort = (sortParam) => {
   switch (sortParam) {
     case "title":
-      return { title: 1 };
+      return [{ title: "asc" }];
     case "credits":
-      return { credits: -1, createdAt: -1 };
+      return [{ credits: "desc" }, { createdAt: "desc" }];
     case "eventDate":
-      return { eventDate: -1, createdAt: -1 };
+      return [{ eventDate: { sort: "desc", nulls: "last" } }, { createdAt: "desc" }];
     default:
-      return { createdAt: -1 };
+      return [{ createdAt: "desc" }];
   }
 };
 
 const validateModeSpecificRequirements = (content) => {
-  if (content.learningMode === "course" && content.modules.length === 0) {
+  const modules = Array.isArray(content.modules) ? content.modules : [];
+  const attachments = Array.isArray(content.attachments) ? content.attachments : [];
+
+  if (content.learningMode === "course" && modules.length === 0) {
     return "Course content requires at least one module";
   }
 
@@ -304,7 +339,7 @@ const validateModeSpecificRequirements = (content) => {
     content.learningMode !== "course" &&
     !content.fileUrl &&
     !content.primaryAsset &&
-    content.attachments.length === 0
+    attachments.length === 0
   ) {
     return "Session content requires a file upload, attachment, or external URL";
   }
@@ -340,6 +375,46 @@ const uploadIncomingFiles = async (files = {}) => {
   return { primaryAsset, thumbnailAsset, attachments };
 };
 
+const moduleFields = (module, position) => ({
+  title: module.title,
+  content: module.content,
+  resourceUrl: module.resourceUrl,
+  estimatedMinutes: module.estimatedMinutes,
+  position
+});
+
+/**
+ * Replace a content item's modules with the submitted list, in order.
+ * Submitted modules that carry the ID of one of this item's modules are
+ * updated in place (keeping learners' progress); the rest are created.
+ * Modules left out are deleted, together with their module progress.
+ */
+const syncModules = async (tx, contentId, existingModules, incomingModules) => {
+  const existingIds = new Set(existingModules.map((module) => module.id));
+  const keptIds = incomingModules
+    .filter((module) => module._id && existingIds.has(module._id))
+    .map((module) => module._id);
+
+  await tx.contentModule.deleteMany({
+    where: { contentId, id: { notIn: keptIds } }
+  });
+
+  for (const [position, module] of incomingModules.entries()) {
+    if (module._id && existingIds.has(module._id)) {
+      await tx.contentModule.update({
+        where: { id: module._id },
+        data: moduleFields(module, position)
+      });
+    } else {
+      await tx.contentModule.create({
+        data: { ...moduleFields(module, position), contentId }
+      });
+    }
+  }
+};
+
+const assetList = (value) => (Array.isArray(value) ? value : []);
+
 export const createContent = async (req, res) => {
   try {
     const { errors, data } = validateContentPayload(req.body);
@@ -348,22 +423,39 @@ export const createContent = async (req, res) => {
       return res.status(400).json({ message: "Invalid content payload", errors });
     }
 
-    const uploadedAssets = await uploadIncomingFiles(req.files);
+    const files = req.files || {};
+    const { modules = [], ...fields } = data;
 
-    const content = new Content({
-      ...data,
-      ...uploadedAssets,
-      createdBy: req.user.id,
-      archivedAt: data.isLiveEvent ? null : data.archivedAt ?? null
+    // Check the session/course rules before uploading, so a rejected request
+    // does not leave orphaned files in Cloudinary.
+    const modeError = validateModeSpecificRequirements({
+      ...fields,
+      modules,
+      primaryAsset: files.primaryAsset?.[0] ? true : null,
+      attachments: files.attachments || []
     });
-
-    const modeError = validateModeSpecificRequirements(content);
     if (modeError) {
       return res.status(400).json({ message: modeError });
     }
 
-    await content.save();
-    return res.status(201).json(content);
+    const uploadedAssets = await uploadIncomingFiles(files);
+
+    const content = await prisma.content.create({
+      data: {
+        ...fields,
+        ...(uploadedAssets.primaryAsset ? { primaryAsset: uploadedAssets.primaryAsset } : {}),
+        ...(uploadedAssets.thumbnailAsset ? { thumbnailAsset: uploadedAssets.thumbnailAsset } : {}),
+        attachments: uploadedAssets.attachments,
+        archivedAt: data.isLiveEvent ? null : data.archivedAt ?? null,
+        createdBy: { connect: { id: req.user.id } },
+        modules: {
+          create: modules.map((module, position) => moduleFields(module, position))
+        }
+      },
+      include: orderedModules
+    });
+
+    return res.status(201).json(serializeContent(content));
   } catch (err) {
     console.error("Create content error:", err);
     return res.status(500).json({
@@ -374,16 +466,19 @@ export const createContent = async (req, res) => {
 
 export const getAllContent = async (req, res) => {
   try {
-    const filters = buildContentQuery(req.query);
-    const sort = parseSort(req.query.sort);
-    const limit = Math.min(Number(req.query.limit) || 50, 100);
+    const where = await buildContentQuery(req.query);
+    const orderBy = parseSort(queryString(req.query.sort));
+    const requestedLimit = Math.trunc(Number(queryString(req.query.limit))) || 50;
+    const limit = Math.min(Math.max(requestedLimit, 1), 100);
 
-    const data = await Content.find(filters)
-      .populate("createdBy", "name email")
-      .sort(sort)
-      .limit(limit);
+    const data = await prisma.content.findMany({
+      where,
+      orderBy,
+      take: limit,
+      include: contentInclude
+    });
 
-    return res.json(data);
+    return res.json(data.map(serializeContent));
   } catch (err) {
     console.error("Fetch content error:", err);
     return res.status(500).json({ message: "Failed to fetch content" });
@@ -392,18 +487,20 @@ export const getAllContent = async (req, res) => {
 
 export const getSingleContent = async (req, res) => {
   try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    if (!isValidId(req.params.id)) {
       return res.status(400).json({ message: "Invalid content id" });
     }
 
-    const content = await Content.findById(req.params.id)
-      .populate("createdBy", "name email");
+    const content = await prisma.content.findUnique({
+      where: { id: req.params.id },
+      include: contentInclude
+    });
 
     if (!content) {
       return res.status(404).json({ message: "Content not found" });
     }
 
-    return res.json(content);
+    return res.json(serializeContent(content));
   } catch (err) {
     console.error("Get single content error:", err);
     return res.status(500).json({ message: "Failed to fetch content" });
@@ -412,7 +509,7 @@ export const getSingleContent = async (req, res) => {
 
 export const updateContent = async (req, res) => {
   try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    if (!isValidId(req.params.id)) {
       return res.status(400).json({ message: "Invalid content id" });
     }
 
@@ -421,38 +518,67 @@ export const updateContent = async (req, res) => {
       return res.status(400).json({ message: "Invalid content payload", errors });
     }
 
-    const content = await Content.findById(req.params.id);
-    if (!content) {
+    const existing = await prisma.content.findUnique({
+      where: { id: req.params.id },
+      include: orderedModules
+    });
+    if (!existing) {
       return res.status(404).json({ message: "Content not found" });
     }
 
-    const uploadedAssets = await uploadIncomingFiles(req.files);
+    const files = req.files || {};
+    const { modules: incomingModules, ...fields } = data;
 
-    Object.assign(content, data);
-
-    if (uploadedAssets.primaryAsset) {
-      content.primaryAsset = uploadedAssets.primaryAsset;
+    // Validate the would-be result before uploading anything.
+    const candidate = { ...existing, ...fields };
+    if (incomingModules !== undefined) {
+      candidate.modules = incomingModules;
+    }
+    if (files.primaryAsset?.[0]) {
+      candidate.primaryAsset = true;
+    }
+    if (files.attachments?.length) {
+      candidate.attachments = [...assetList(existing.attachments), ...files.attachments];
     }
 
-    if (uploadedAssets.thumbnailAsset) {
-      content.thumbnailAsset = uploadedAssets.thumbnailAsset;
-    }
-
-    if (uploadedAssets.attachments.length > 0) {
-      content.attachments = [...content.attachments, ...uploadedAssets.attachments];
-    }
-
-    if (content.isLiveEvent) {
-      content.archivedAt = null;
-    }
-
-    const modeError = validateModeSpecificRequirements(content);
+    const modeError = validateModeSpecificRequirements(candidate);
     if (modeError) {
       return res.status(400).json({ message: modeError });
     }
 
-    await content.save();
-    return res.json(content);
+    const uploadedAssets = await uploadIncomingFiles(files);
+
+    const updateData = { ...fields };
+
+    if (uploadedAssets.primaryAsset) {
+      updateData.primaryAsset = uploadedAssets.primaryAsset;
+    }
+
+    if (uploadedAssets.thumbnailAsset) {
+      updateData.thumbnailAsset = uploadedAssets.thumbnailAsset;
+    }
+
+    if (uploadedAssets.attachments.length > 0) {
+      updateData.attachments = [...assetList(existing.attachments), ...uploadedAssets.attachments];
+    }
+
+    if (candidate.isLiveEvent) {
+      updateData.archivedAt = null;
+    }
+
+    const content = await prisma.$transaction(async (tx) => {
+      if (incomingModules !== undefined) {
+        await syncModules(tx, existing.id, existing.modules, incomingModules);
+      }
+
+      return tx.content.update({
+        where: { id: existing.id },
+        data: updateData,
+        include: orderedModules
+      });
+    });
+
+    return res.json(serializeContent(content));
   } catch (err) {
     console.error("Update content error:", err);
     return res.status(500).json({
@@ -463,17 +589,20 @@ export const updateContent = async (req, res) => {
 
 export const deleteContent = async (req, res) => {
   try {
-    if (!mongoose.Types.ObjectId.isValid(req.params.id)) {
+    if (!isValidId(req.params.id)) {
       return res.status(400).json({ message: "Invalid content id" });
     }
 
-    const content = await Content.findByIdAndDelete(req.params.id);
-    if (!content) {
-      return res.status(404).json({ message: "Content not found" });
-    }
+    // Modules, progress and discussions are removed by ON DELETE CASCADE;
+    // certificates keep their record with content_id set to NULL.
+    await prisma.content.delete({ where: { id: req.params.id } });
 
     return res.json({ message: "Content deleted successfully" });
   } catch (err) {
+    if (err?.code === "P2025") {
+      return res.status(404).json({ message: "Content not found" });
+    }
+
     console.error("Delete content error:", err);
     return res.status(500).json({ message: "Failed to delete content" });
   }
