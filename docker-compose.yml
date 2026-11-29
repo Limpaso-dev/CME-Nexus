@@ -1,9 +1,10 @@
 name: cme-nexus
 
-# Local development stack: PostgreSQL + the CME Nexus API.
-#   docker compose up -d db        start only the database (run the API with `npm run dev`)
-#   docker compose up -d --build   start the database and the API container
-# The frontend keeps running on the host with `npm run dev` (Vite, port 5173).
+# Local stack: PostgreSQL, the CME Nexus API and the frontend.
+#   docker compose up -d --build   start everything, then open http://localhost:5173
+#   docker compose up -d db        start only the database (run the API and frontend with `npm run dev`)
+# The frontend container serves a production build. After changing frontend code, run
+# `docker compose up -d --build frontend`. Production still deploys the frontend to Vercel.
 
 services:
   db:
@@ -37,12 +38,26 @@ services:
         required: false
     environment:
       DATABASE_URL: postgresql://${POSTGRES_USER:-cme}:${POSTGRES_PASSWORD:-cme_dev_password}@db:5432/${POSTGRES_DB:-cme_nexus}
-      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:5173}
+      FRONTEND_URL: ${FRONTEND_URL:-http://localhost:${FRONTEND_PORT:-5173}}
       PORT: "5000"
     ports:
       - "${API_PORT:-5000}:5000"
     volumes:
       - certificates:/app/certificates
+
+  frontend:
+    build:
+      context: ./frontend
+      args:
+        # Baked in at build time. The browser calls the API directly, so these are
+        # addresses as seen from your machine, not from inside Docker.
+        VITE_API_URL: ${VITE_API_URL:-http://localhost:${API_PORT:-5000}/api}
+        VITE_SITE_URL: ${VITE_SITE_URL:-http://localhost:${FRONTEND_PORT:-5173}}
+    restart: unless-stopped
+    depends_on:
+      - api
+    ports:
+      - "${FRONTEND_PORT:-5173}:80"
 
 volumes:
   pgdata:

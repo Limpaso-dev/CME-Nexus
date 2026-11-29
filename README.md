@@ -4,48 +4,60 @@ Continuous Medical Education platform for healthcare practitioners in Kenya.
 
 | Part | Stack | Hosting |
 | --- | --- | --- |
-| `frontend/` | React 19, Vite, Tailwind CSS | Vercel |
+| `frontend/` | React 19, Vite, Tailwind CSS | Vercel (an nginx container locally) |
 | `backend/` | Node.js, Express 5, Prisma | Docker image (host to be chosen) |
 | Database | PostgreSQL 16 | Docker locally; managed PostgreSQL in production |
 | Files | Cloudinary | Cloudinary |
 
 ## Run it locally
 
-You need Node.js 24 (or 22.18+) and Docker Desktop.
+You need Docker Desktop. Node.js 24 (or 22.18+) is only needed for the live-reload setup below.
 
 1. Create `backend/.env` from `backend/.env.example` and set `JWT_SECRET` (plus the Cloudinary keys if you will upload files).
-2. Start PostgreSQL and the API:
+2. Start everything:
 
    ```bash
    docker compose up -d --build
    ```
 
-   The API listens on http://localhost:5000/api and applies database migrations when it starts.
-   To run the API on your machine instead (with auto-reload), start only the database:
+   | Container | Address |
+   | --- | --- |
+   | `frontend` (the app) | http://localhost:5173 |
+   | `api` | http://localhost:5000/api |
+   | `db` (PostgreSQL) | localhost:5433 |
 
-   ```bash
-   docker compose up -d db
-   cd backend
-   npm install
-   npm run db:deploy
-   npm run dev
-   ```
+   The API applies database migrations when it starts. The frontend container serves a production build, so after changing frontend code run `docker compose up -d --build frontend`.
 
-3. Start the frontend:
-
-   ```bash
-   cd frontend
-   npm install
-   npm run dev
-   ```
-
-   It opens on http://localhost:5173 and talks to http://localhost:5000/api by default (`VITE_API_URL`).
-
-4. Make yourself an admin: register in the app, then run
-   `npm run db:make-admin -- you@example.com` in `backend/`
-   (or `docker compose exec api node scripts/make-admin.js you@example.com`). Log in again afterwards.
+3. Make yourself an admin: register in the app, then run
+   `docker compose exec api node scripts/make-admin.js you@example.com`. Log in again afterwards.
 
 Stop everything with `docker compose stop`. Data stays in the `pgdata` volume; `docker compose down -v` deletes it.
+
+### Live reload while editing
+
+Keep only the database in Docker, because the API and frontend dev servers use the same ports (5000 and 5173):
+
+```bash
+docker compose stop api frontend
+docker compose up -d db
+```
+
+Then run each in its own terminal:
+
+```bash
+cd backend
+npm install
+npm run db:deploy
+npm run dev
+```
+
+```bash
+cd frontend
+npm install
+npm run dev
+```
+
+For this, `backend/.env` needs the `DATABASE_URL` line from `backend/.env.example`. To make an admin, run `npm run db:make-admin -- you@example.com` in `backend/`.
 
 ## Database
 
@@ -74,6 +86,6 @@ The script refuses to write into a database that already has data. Add `--reset-
 
 ## Deployment notes
 
-- Frontend: Vercel, with `VITE_API_URL` set to the API's public URL plus `/api`.
+- Frontend: Vercel, with `VITE_API_URL` set to the API's public URL plus `/api`. `frontend/Dockerfile` and `frontend/nginx.conf` are only for the local Docker stack.
 - API: build `backend/Dockerfile` on any Docker host and set `DATABASE_URL`, `JWT_SECRET`, `FRONTEND_URL` and the `CLOUDINARY_*` variables. The hosting choice is still open; `render.yaml` describes the previous non-Docker Render setup and needs updating once a host is chosen.
 - Certificate PDFs are written to `/app/certificates` inside the container. Without persistent storage they are lost on each redeploy.
